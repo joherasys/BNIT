@@ -1,5 +1,6 @@
 /* BNIT engine. The file format is described in FORMAT.md. */
 #include "core.h"
+#include "gz.h"
 #include <bcrypt.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -551,6 +552,14 @@ static void write_zone(const wchar_t *path, const uint8_t *buf, DWORD n)
     free(z);
 }
 
+static void finish_file(const wchar_t *path, const uint8_t *zone, DWORD zn, uint64_t mt)
+{
+    write_zone(path, zone, zn);
+    FILETIME ft = { (DWORD)mt, (DWORD)(mt >> 32) };
+    HANDLE t = CreateFileW(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (t != INVALID_HANDLE_VALUE) { if (mt) SetFileTime(t, NULL, NULL, &ft); CloseHandle(t); }
+}
+
 /* dest NULL: only check everything, write nothing. */
 static BnResult read_records(BnJob *j, Stream *s, const wchar_t *dest, const uint8_t *zone, DWORD zn, BnPhase ph, uint64_t total)
 {
@@ -588,15 +597,7 @@ static BnResult read_records(BnJob *j, Stream *s, const wchar_t *dest, const uin
             size -= k;
             tick(j, ph, s->raw, total);
         }
-        if (f) {
-            FILETIME ft = { (DWORD)mt, (DWORD)(mt >> 32) };
-            CloseHandle(f);
-            if (!r) {
-                write_zone(path, zone, zn);
-                HANDLE t = CreateFileW(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-                if (t != INVALID_HANDLE_VALUE) { if (mt) SetFileTime(t, NULL, NULL, &ft); CloseHandle(t); }
-            }
-        }
+        if (f) { CloseHandle(f); if (!r) finish_file(path, zone, zn, mt); }
         if (!r) { if (h[0] == 1) j->files++; else j->dirs++; }
         free(path); free(w);
         if (r) break;
@@ -835,6 +836,273 @@ done:
     return best;
 }
 
+/* ---------- .gz and .tar, unpacked all the way ---------- */
+
+typedef struct { BnJob *j; HANDLE h; Gz *gz; uint64_t raw, total; uint8_t *buf; uint32_t n, pos; } Src;
+
+static int src_raw(void *ctx, uint8_t *b, uint32_t cap)
+{
+    Src *s = ctx; DWORD got;
+    if (InterlockedCompareExchange(&s->j->cancel, 0, 0) || !read_upto(s->h, b, cap, &got)) return -1;
+    s->raw += got;
+    tick(s->j, BN_UNPACKING, s->raw, s->total);
+    return (int)got;
+}
+
+static BnResult src_fill(Src *s)
+{
+    int n = s->gz ? gz_read(s->gz, s->buf, CHUNK) : src_raw(s, s->buf, CHUNK);
+    s->pos = 0; s->n = n > 0 ? (uint32_t)n : 0;
+    if (n >= 0) return BN_OK;
+    if (InterlockedCompareExchange(&s->j->cancel, 0, 0)) return BN_CANCEL;
+    return s->gz && n == -1 ? fail(s->j, BN_DAMAGED, L"The compressed data is damaged or incomplete.") : fail(s->j, BN_ERR, L"The file could not be read.");
+}
+
+/* Hands the next n bytes to f (if any) and to p (if any). */
+static BnResult src_take(Src *s, uint8_t *p, HANDLE f, uint64_t n)
+{
+    while (n) {
+        if (s->pos == s->n) {
+            BnResult r = src_fill(s);
+            if (r) return r;
+            if (!s->n) return fail(s->j, BN_DAMAGED, L"The archive is damaged or incomplete.");
+        }
+        uint32_t k = s->n - s->pos; if (k > n) k = (uint32_t)n;
+        if (p) { memcpy(p, s->buf + s->pos, k); p += k; }
+        if (f && !write_all(f, s->buf + s->pos, k)) return fail(s->j, BN_ERR, GetLastError() == ERROR_DISK_FULL ? L"The disk is full." : L"A file could not be written.");
+        s->pos += k; n -= k;
+    }
+    return BN_OK;
+}
+
+/* A number in a TAR header: octal text, or binary if the top bit is set. */
+static BOOL tar_num(const uint8_t *p, int n, uint64_t *v)
+{
+    *v = 0;
+    if (p[0] == 0x80) { for (int i = 1; i < n; i++) { if (*v >> 55) return FALSE; *v = *v << 8 | p[i]; } return TRUE; }
+    int i = 0;
+    while (i < n && p[i] == ' ') i++;
+    for (; i < n && p[i] >= '0' && p[i] <= '7'; i++) *v = *v << 3 | (uint64_t)(p[i] - '0');
+    return i == n || p[i] == 0 || p[i] == ' ';
+}
+
+/* Turns a TAR name into a safe relative Windows path. NULL if it tries to leave the folder. Empty means the folder itself. */
+static wchar_t *tar_path(const char *u, BOOL *changed)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, u, -1, NULL, 0);
+    wchar_t *w = xalloc(((size_t)n + 1) * sizeof *w), *out = xalloc(((size_t)n * 2 + 4) * sizeof *out), *o = out, *p = w;
+    MultiByteToWideChar(CP_UTF8, 0, u, -1, w, n);
+    while (*p) {
+        wchar_t *e = wcschr(p, L'/'), *next = e ? e + 1 : p + wcslen(p);
+        if (e) *e = 0;
+        size_t k = wcslen(p);
+        if (k && wcscmp(p, L".")) {
+            if (!wcscmp(p, L"..") || k > 250) { free(w); free(out); return NULL; }
+            if (o != out) *o++ = L'\\';
+            wchar_t *c = o;
+            for (size_t i = 0; i < k; i++) { if (p[i] < 32 || wcschr(L"\\:*?\"<>|", p[i])) { *o++ = L'_'; *changed = TRUE; } else *o++ = p[i]; }
+            if (o[-1] == L'.' || o[-1] == L' ') { o[-1] = L'_'; *changed = TRUE; }
+            *o = 0;
+            if (!bn_safe_path(c)) { memmove(c + 1, c, (k + 1) * sizeof *c); *c = L'_'; o++; *changed = TRUE; }   /* NUL, CON and the like */
+        }
+        p = next;
+    }
+    free(w);
+    return out;
+}
+
+/* Makes every folder on the way to path, below its first skip characters. */
+static BOOL make_dirs(BnJob *j, wchar_t *path, size_t skip, BOOL self)
+{
+    for (wchar_t *c = path + skip;; c++) {
+        if (*c && *c != L'\\') continue;
+        wchar_t was = *c;
+        if (!was && !self) return TRUE;
+        *c = 0;
+        BOOL ok = CreateDirectoryW(path, NULL); DWORD e = ok ? 0 : GetLastError();
+        if (ok) j->dirs++;
+        else if (e == ERROR_ALREADY_EXISTS) { DWORD a = GetFileAttributesW(path); ok = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
+        *c = was;
+        if (!ok) { SetLastError(e); return FALSE; }
+        if (!was) return TRUE;
+    }
+}
+
+/* Linux allows "Readme" next to "readme"; Windows does not. Numbers the later one in path. */
+static HANDLE create_free(wchar_t **path, BOOL *changed)
+{
+    wchar_t *base = *path;
+    for (int i = 1;; i++) {
+        wchar_t *p = base;
+        if (i > 1) {
+            const wchar_t *b = basename_of(base), *dot = wcsrchr(b, L'.');
+            if (!dot || dot == b) dot = b + wcslen(b);
+            p = fmt(L"%.*ls (%d)%ls", (int)(dot - base), base, i, dot);
+        }
+        HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD e = GetLastError();
+        if (h != INVALID_HANDLE_VALUE || e != ERROR_FILE_EXISTS || i > 9999) {
+            if (p != base) { free(base); *changed = TRUE; }
+            *path = p; SetLastError(e);
+            return h;
+        }
+        if (p != base) free(p);
+    }
+}
+
+/* Reads the "length key=value" lines that newer TAR files put before an entry. */
+static BOOL tar_pax(char *b, size_t n, char **name, char **link, uint64_t *size, BOOL *hassize, uint64_t *mtime)
+{
+    size_t at = 0;
+    while (at < n && b[at]) {
+        char *e; unsigned long k = strtoul(b + at, &e, 10);
+        if (*e != ' ' || k > n - at || b + at + k <= e + 1 || b[at + k - 1] != '\n') return FALSE;
+        b[at + k - 1] = 0;
+        char *key = e + 1, *v = strchr(key, '=');
+        if (!v) return FALSE;
+        *v++ = 0;
+        if (!strcmp(key, "path")) { free(*name); *name = _strdup(v); }
+        else if (!strcmp(key, "linkpath")) { free(*link); *link = _strdup(v); }
+        else if (!strcmp(key, "size")) { *size = strtoull(v, NULL, 10); *hassize = TRUE; }
+        else if (!strcmp(key, "mtime")) *mtime = v[0] == '-' ? 0 : strtoull(v, NULL, 10);
+        else if (!strncmp(key, "GNU.sparse", 10)) return FALSE;
+        at += k;
+    }
+    return TRUE;
+}
+
+static BnResult read_tar(Src *s, const wchar_t *dest, const uint8_t *zone, DWORD zn)
+{
+    BnJob *j = s->j; BnResult r = BN_OK; uint8_t h[512];
+    char *lname = NULL, *llink = NULL; uint64_t psize = 0, pmtime = 0, skipped = 0, renamed = 0; BOOL hassize = FALSE;
+    size_t dl = wcslen(dest) + 1;
+    for (;;) {
+        if (InterlockedCompareExchange(&j->cancel, 0, 0)) { r = BN_CANCEL; break; }
+        if (s->pos == s->n) { if ((r = src_fill(s))) break; if (!s->n) break; }      /* no end mark: some programs leave it out */
+        if ((r = src_take(s, h, NULL, 512))) break;
+        uint64_t sum, want = 0, size, mt; BOOL zero = TRUE;
+        for (int i = 0; i < 512; i++) { want += i >= 148 && i < 156 ? ' ' : h[i]; if (h[i]) zero = FALSE; }
+        if (zero) {
+            /* Read to the very end, so a .gz gets its damage check. */
+            do { s->pos = s->n; r = src_fill(s); } while (!r && s->n);
+            break;
+        }
+        if (!tar_num(h + 148, 8, &sum) || sum != want || !tar_num(h + 124, 12, &size)) { r = fail(j, BN_DAMAGED, L"The archive is damaged."); break; }
+        if (!tar_num(h + 136, 12, &mt)) mt = 0;
+        char type = (char)h[156];
+        if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
+            if (size > CHUNK) { r = fail(j, BN_DAMAGED, L"The archive is damaged."); break; }
+            char *b = xalloc((size_t)size + 1);
+            r = src_take(s, (uint8_t *)b, NULL, size);
+            if (!r) r = src_take(s, NULL, NULL, (512 - size % 512) % 512);
+            if (!r && type == 'L') { free(lname); lname = b; b = NULL; }
+            else if (!r && type == 'K') { free(llink); llink = b; b = NULL; }
+            else if (!r && type == 'x' && !tar_pax(b, (size_t)size, &lname, &llink, &psize, &hassize, &pmtime)) r = fail(j, BN_ERR, L"The archive uses a feature BNIT doesn't support.");
+            free(b);
+            if (r) break;
+            continue;
+        }
+        if (type == 'S' || type == 'M') { r = fail(j, BN_ERR, L"The archive uses a feature BNIT doesn't support."); break; }
+        if (hassize) size = psize;
+        if (pmtime) mt = pmtime;
+        char shortn[260], shortl[101];
+        _snprintf_s(shortl, sizeof shortl, _TRUNCATE, "%.100s", (char *)h + 157);
+        if (h[345] && !memcmp(h + 257, "ustar\0", 6)) _snprintf_s(shortn, sizeof shortn, _TRUNCATE, "%.155s/%.100s", (char *)h + 345, (char *)h);
+        else _snprintf_s(shortn, sizeof shortn, _TRUNCATE, "%.100s", (char *)h);
+        const char *name = lname ? lname : shortn, *link = llink ? llink : shortl;
+        BOOL dir = type == '5' || ((type == 0 || type == '0') && *name && name[strlen(name) - 1] == '/');
+        BOOL file = !dir && (type == 0 || type == '0' || type == '7'), changed = FALSE;
+        wchar_t *rel = tar_path(name, &changed);
+        if (type >= '1' && type <= '6') size = 0;                 /* links, devices and folders carry no data */
+        if (!rel || (!dir && !file && type != '1') || (!*rel && !dir)) { skipped++; r = src_take(s, NULL, NULL, size); }
+        else if (*rel) {
+            wchar_t *path = fmt(L"%ls\\%ls", dest, rel);
+            if (!make_dirs(j, path, dl, dir)) r = winfail(j, GetLastError(), L"A folder could not be created.", path);
+            else if (type == '1') {
+                /* A second name for a file that came earlier: make a copy. */
+                BOOL c2 = FALSE; wchar_t *lr = tar_path(link, &c2), *from = lr && *lr ? fmt(L"%ls\\%ls", dest, lr) : NULL;
+                if (from && CopyFileW(from, path, TRUE)) j->files++; else skipped++;
+                free(lr); free(from);
+            } else if (file) {
+                HANDLE f = create_free(&path, &changed);
+                if (f == INVALID_HANDLE_VALUE) r = winfail(j, GetLastError(), L"A file could not be created.", path);
+                else {
+                    r = src_take(s, NULL, f, size);
+                    CloseHandle(f);
+                    if (!r) { finish_file(path, zone, zn, mt && mt < 1ull << 36 ? (mt + 11644473600ull) * 10000000ull : 0); j->files++; }
+                }
+            }
+            free(path);
+            if (changed) renamed++;
+        }
+        free(rel);
+        if (!r) r = src_take(s, NULL, NULL, (512 - size % 512) % 512);
+        free(lname); free(llink); lname = llink = NULL; hassize = FALSE; pmtime = 0;
+        if (r) break;
+    }
+    free(lname); free(llink);
+    if (!r && (skipped || renamed)) {
+        size_t k = 0;
+        if (skipped) k = (size_t)swprintf(j->note, _countof(j->note), L"Left out: %llu links or special items that Windows can't use safely.", (unsigned long long)skipped);
+        if (renamed) swprintf(j->note + k, _countof(j->note) - k, L"%lsNames changed slightly because Windows doesn't allow them: %llu.", k ? L"\n" : L"", (unsigned long long)renamed);
+    }
+    j->skipped = skipped;
+    return r;
+}
+
+static BOOL is_archive(const wchar_t *ext) { return ext && (!wcscmp(ext, L".gz") || !wcscmp(ext, L".tar")); }
+
+/* Unpacks a .gz, .tar or .tar.gz into a new folder, or a new file if only one thing was compressed. */
+static BnResult unpack_archive(BnJob *j, const wchar_t *path, const wchar_t *parent, const wchar_t *stem0, const uint8_t *zone, DWORD zn, wchar_t **final, BOOL *checked)
+{
+    Src s = { .j = j }; BnResult r; BnInfo in; LARGE_INTEGER z = { 0 }; DWORD got; uint8_t two[2] = { 0 };
+    wchar_t *stem = fmt(L"%ls", stem0), *dot = wcsrchr(stem, L'.'), *part = NULL; int made = 0;
+    if (dot && dot != stem && (!_wcsicmp(dot, L".tar") || !_wcsicmp(dot, L".tgz") || !_wcsicmp(dot, L".gz"))) *dot = 0;
+    dot = wcsrchr(stem, L'.');
+    if (dot && dot != stem && !_wcsicmp(dot, L".tar")) *dot = 0;
+    s.buf = malloc(CHUNK);
+    s.h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (s.h == INVALID_HANDLE_VALUE || !GetFileSizeEx(s.h, &z) || !read_upto(s.h, two, 2, &got)) { r = winfail(j, GetLastError(), L"The file could not be read.", path); goto done; }
+    s.total = (uint64_t)z.QuadPart; z.QuadPart = 0; SetFilePointerEx(s.h, z, NULL, FILE_BEGIN);
+    *checked = two[0] == 0x1F && two[1] == 0x8B;
+    if (*checked) s.gz = gz_new(src_raw, &s);
+    if (!s.buf || (*checked && !s.gz)) { r = fail(j, BN_ERR, L"There is not enough memory."); goto done; }
+    if ((r = src_fill(&s))) goto done;
+    bn_identify_bytes(s.buf, s.n > 65536 ? 65536 : s.n, s.n < CHUNK ? s.n : 0, &in);
+    part = free_name(parent, stem, L".unpack.part");
+    BOOL tar = in.ext && !wcscmp(in.ext, L".tar");
+    if (tar) {
+        if (!CreateDirectoryW(part, NULL)) { r = winfail(j, GetLastError(), L"A folder could not be created here.", parent); goto done; }
+        made = 2;
+        r = read_tar(&s, part, zone, zn);
+    } else {
+        HANDLE f = CreateFileW(part, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE) { r = winfail(j, GetLastError(), L"A file could not be created here.", parent); goto done; }
+        made = 1;
+        while (!r && s.n) { r = src_take(&s, NULL, f, s.n); if (!r) r = src_fill(&s); }
+        CloseHandle(f);
+        if (!r) { write_zone(part, zone, zn); j->files = 1; }
+    }
+    if (r) goto done;
+    *final = free_name(parent, stem, tar ? L"" : in.ext ? in.ext : in.kind == BK_BNIT || in.kind == BK_BNIT_LOCKED ? L".bin" : L".dat");
+    if (!move_retry(part, *final, 0)) { r = winfail(j, GetLastError(), L"The result could not be given its name.", *final); free(*final); *final = NULL; goto done; }
+    made = 0;
+done:
+    if (s.h != INVALID_HANDLE_VALUE) CloseHandle(s.h);
+    if (made == 2) remove_tree(part); else if (made) DeleteFileW(part);
+    if (s.buf) { SecureZeroMemory(s.buf, CHUNK); free(s.buf); }
+    free(s.gz); free(stem); free(part);
+    if (r) j->files = j->dirs = j->skipped = 0;
+    return r;
+}
+
+/* The archive could not be unpacked, so the user gets the archive itself, and the reason. */
+static void keep_archive(BnJob *j)
+{
+    _snwprintf_s(j->note, _countof(j->note), _TRUNCATE, L"BNIT could not unpack the archive inside, so it saved the archive itself. The reason: %.350ls", j->err);
+    j->err[0] = 0;
+}
+
 static DWORD CALLBACK copy_tick(LARGE_INTEGER total, LARGE_INTEGER done, LARGE_INTEGER a, LARGE_INTEGER b, DWORD c, DWORD d, HANDLE e, HANDLE f, LPVOID ctx)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
@@ -848,7 +1116,8 @@ BnResult bn_open_other(BnJob *j, const wchar_t *binname, const wchar_t *parentna
     BnInfo in; BnResult r = BN_OK; uint8_t zone[2048]; DWORD got; LARGE_INTEGER z = { 0 };
     wchar_t *bin = bn_fullpath(binname), *parent = bn_fullpath(parentname), *stem = stem_of(bin), *part = NULL, *final = NULL;
     HANDLE h = INVALID_HANDLE_VALUE, o = INVALID_HANDLE_VALUE; uint8_t *b = NULL; BOOL made = FALSE; Gcm g = { 0 };
-    const wchar_t *ext = L"";
+    const wchar_t *ext = L"", *what = NULL; BOOL checked = FALSE, kept = FALSE;
+    DWORD zn = read_zone(bin, zone, sizeof zone);
     j->files = j->dirs = j->skipped = 0; j->err[0] = j->note[0] = 0; if (cch) madep[0] = 0;
     if (!bn_identify(bin, &in, j->err, _countof(j->err))) { r = BN_ERR; goto done; }
     if (in.kind != BK_KNOWN && in.kind != BK_RAWCD && in.kind != BK_OPENSSL) { r = fail(j, BN_ERR, L"BNIT can't open this file. It is %ls.", in.what); goto done; }
@@ -859,6 +1128,12 @@ BnResult bn_open_other(BnJob *j, const wchar_t *binname, const wchar_t *parentna
     part = free_name(parent, stem, L".part"); ext = in.ext ? in.ext : L"";
 
     if (in.kind == BK_KNOWN) {
+        if (is_archive(ext)) {
+            r = unpack_archive(j, bin, parent, stem, zone, zn, &final, &checked);
+            if (r == BN_OK) { if (cch) _snwprintf_s(madep, cch, _TRUNCATE, L"%ls", show(final)); goto done; }
+            if (r == BN_CANCEL) goto done;
+            keep_archive(j); r = BN_OK;
+        }
         CloseHandle(h); h = INVALID_HANDLE_VALUE; made = TRUE;
         if (!CopyFileExW(bin, part, copy_tick, j, NULL, COPY_FILE_FAIL_IF_EXISTS)) {
             DWORD e = GetLastError();
@@ -897,7 +1172,7 @@ BnResult bn_open_other(BnJob *j, const wchar_t *binname, const wchar_t *parentna
         if (in.kind == BK_OPENSSL) {
             if (got % 16 || !cbc(&g, iv, b, got)) { r = damaged(j); goto done; }
             if (done == size) { int p = padding(b + got - 16); if (!p) { r = damaged(j); goto done; } n = got - (DWORD)p; }
-            if (firstpart) { BnInfo x; bn_identify_bytes(b, n > 65536 ? 65536 : n, size - 16, &x); ext = x.ext ? x.ext : (x.kind == BK_BNIT || x.kind == BK_BNIT_LOCKED) ? L".bin" : L".dat"; }
+            if (firstpart) { BnInfo x; bn_identify_bytes(b, n > 65536 ? 65536 : n, size - 16, &x); ext = x.ext ? x.ext : (x.kind == BK_BNIT || x.kind == BK_BNIT_LOCKED) ? L".bin" : L".dat"; what = x.what; }
         } else {
             n = 0;
             for (DWORD at = 0; at < got; at += 2352) {
@@ -911,8 +1186,22 @@ BnResult bn_open_other(BnJob *j, const wchar_t *binname, const wchar_t *parentna
         tick(j, BN_OPENING, done, size);
     }
     CloseHandle(o); o = INVALID_HANDLE_VALUE;
-    write_zone(part, zone, read_zone(bin, zone, sizeof zone));
-    if (in.kind == BK_OPENSSL) wcscpy_s(j->note, _countof(j->note), sure == 2
+    write_zone(part, zone, zn);
+    if (in.kind == BK_OPENSSL && is_archive(ext)) {
+        r = unpack_archive(j, part, parent, stem, zone, zn, &final, &checked);
+        if (r == BN_OK) {
+            /* made is still set, so the unlocked archive is removed below. */
+            size_t k = wcslen(j->note);
+            if (!checked) _snwprintf_s(j->note + k, _countof(j->note) - k, _TRUNCATE, L"%lsThis file carries no damage check, so look the result over before you rely on it.", k ? L"\n" : L"");
+            if (cch) _snwprintf_s(madep, cch, _TRUNCATE, L"%ls", show(final));
+            goto done;
+        }
+        if (r == BN_CANCEL) goto done;
+        keep_archive(j); r = BN_OK; kept = TRUE;
+    }
+    if (in.kind == BK_OPENSSL && !kept && sure == 2 && ext[0] && what && wcscmp(ext, L".txt")) swprintf(j->note, _countof(j->note),
+        L"BNIT removed the lock. Inside is %ls, so open it with the program you use for that. OpenSSL files carry no damage check, so look the result over before you rely on it.", what);
+    else if (in.kind == BK_OPENSSL && !kept) wcscpy_s(j->note, _countof(j->note), sure == 2
         ? L"OpenSSL files carry no damage check, so look the result over before you rely on it."
         : L"BNIT could not confirm the result. If it looks like nonsense, the passphrase was probably wrong.");
 name:

@@ -1,4 +1,4 @@
-/* Engine tests: test.exe [names|damage|damage-locked [slice of]|others|big]. "big" packs a 5 GB file and only runs when asked. */
+/* Engine tests: test.exe [names|damage|damage-locked [slice of]|others|archives|big]. "big" packs a 5 GB file and only runs when asked. */
 #include "core.h"
 #include <bcrypt.h>
 #include <stdio.h>
@@ -9,6 +9,13 @@ static const char *OSSL[3] = {
     "53616c7465645f5fe6f7f17148e349221c215a74b46a5482e220553729ecb53a7987e28d6bf68ccbef2ba9294fd2cdf9afce18de61354d0d51149383fe200b71",   /* openssl enc -aes-256-cbc -pbkdf2 */
     "53616c7465645f5f89e8a61975049414c53ce668c55028e4b64361a28445b76abcace339feb50ba224020a96809c8090f7c8bfe53b8e9ac4f45550a0b820f51a",   /* openssl enc -aes-128-cbc -md sha256 */
     "53616c7465645f5f9c78dfd8f083efa63e63e845f8b3c63634cf2d278e0e5e9dc3f6f9f3d48e224232cb892fa76f50f58afeea0b27515005d1f337b1294b4da2" }; /* openssl enc -aes-192-cbc -md md5 */
+/* a small .tar.gz, locked with openssl enc -aes-256-cbc -pbkdf2 */
+static const char *TGZ =
+    "53616c7465645f5ff709a3a3574e320188b8029511eefb3558accb19f0a52b71539d2039d1c6f0236e8a6fd7f694ea5472d12e7af5221aacb0b073e4c4df09b1de49549229762a176de724"
+    "274018f6b46fbab9e16fd1e6361a1bd560b8f27dcdccb1a169e783e83b6491d92b7584df8345919fab621f54386ff9c57cbfdf5387fc4fcde8b2b0aaf87a5edf1faa66d02902fb10dd458a"
+    "bf47817f56627322c2abc1e95a37cce1f74a1d40aceaea445ac19aa0f1822c42bc9d49f0558b3ff7f1ec9acb6724707f5347682682a921f64822755500fb195eec5af108c4cc97adaedd35"
+    "296ee1961a707ff6fdb605e376a177a488281916bb3238e61a1880cc1a02d62eb8e8dc19af7667b37f00ec3012f07d623b11eda2945ef2f945174fce7f55a5c81a10939aa973c03ea20534"
+    "46eec5cd70a51c295e46adc74ba608e6a69b22945d3d4ae4845a952d6a269ffc156430eb9528cf3eae6a9c603e12f2b930d57daa13362ff60b5addc0d2c7a4217457a3d7";
 static int bad, ran;
 #define CK(x) do { ran++; if (!(x)) { bad++; printf("FAIL line %d: %s   [%ls]\n", __LINE__, #x, J.err); } } while (0)
 static BnJob J;
@@ -176,6 +183,49 @@ static void others(void)
     CK(count(L"*.part") == 0);
 }
 
+static uint8_t TB[65536]; static size_t TN;
+static void entry(const char *name, char type, const char *link, const char *data)
+{
+    uint8_t *h = TB + TN; size_t n = strlen(data); unsigned sum = 0;
+    memset(h, 0, 1024); strncpy((char *)h, name, 100); strcpy((char *)h + 100, "0000644"); sprintf((char *)h + 124, "%011o", (unsigned)n); strcpy((char *)h + 136, "14524733400");
+    h[156] = (uint8_t)type; strncpy((char *)h + 157, link, 100); memcpy(h + 257, "ustar\00000", 8); memset(h + 148, ' ', 8);
+    for (int i = 0; i < 512; i++) sum += h[i];
+    sprintf((char *)h + 148, "%06o", sum); memcpy(h + 512, data, n); TN += 512 + (n + 511) / 512 * 512;
+}
+static BOOL text(const wchar_t *p, const char *want) { size_t n; uint8_t *b = get(p, &n); BOOL r = b && n == strlen(want) && !memcmp(b, want, n); free(b); return r; }
+
+static void archives(void)
+{
+    static uint8_t b[8192]; size_t n = strlen(TGZ) / 2;
+    for (size_t k = 0; k < n; k++) { unsigned v; sscanf(TGZ + 2 * k, "%2x", &v); b[k] = (uint8_t)v; }
+    put(P(L"web.bin"), b, n); put(P(L"web.bin:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3\r\n", 26);
+    CK(bn_open_other(&J, P(L"web.bin"), T, L"open-sesame-1", made, 2048) == BN_OK);
+    CK(wcsstr(made, L"\\web") && !wcschr(wcsrchr(made, L'\\'), L'.')); CK(J.files == 7); CK(J.skipped == 1);
+    CK(text(M(L"site\\index.php"), "<?php echo 1;\n")); CK(text(M(L"site\\copy.php"), "<?php echo 1;\n")); CK(text(M(L"site\\a_b.txt"), "colon"));
+    CK(text(M(L"site\\Readme"), "one")); CK(text(M(L"site\\readme (2)"), "two")); CK(exists(M(L"site\\deep\\er\\x.txt"))); CK(!exists(M(L"site\\link")));
+    wchar_t lng[200] = L"site\\"; for (int i = 0; i < 120; i++) wcscat(lng, L"n"); wcscat(lng, L".txt"); CK(text(M(lng), "long"));
+    CK(exists(M(L"site\\index.php:Zone.Identifier"))); CK(wcsstr(J.note, L"Left out: 1") && wcsstr(J.note, L"slightly") && wcsstr(J.note, L": 2."));
+    FILETIME g; HANDLE h = CreateFileW(M(L"site\\index.php"), GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); GetFileTime(h, NULL, NULL, &g); CloseHandle(h);
+    CK(((uint64_t)g.dwHighDateTime << 32 | g.dwLowDateTime) == (1700000000ull + 11644473600ull) * 10000000ull);
+    CK(count(L"web*") == 2);                                     /* no .gz left lying about */
+    CK(bn_open_other(&J, P(L"web.bin"), T, L"not-the-one", made, 2048) != BN_OK || wcsstr(J.note, L"could not confirm"));
+    /* names that try to escape, and a link followed by a file through it */
+    TN = 0; entry("../up.txt", '0', "", "bad"); entry("a/../../up.txt", '0', "", "bad"); entry("/abs/ok.txt", '0', "", "ok"); entry("C:/drive.txt", '0', "", "ok");
+    entry("ln", '2', "..", ""); entry("ln/through.txt", '0', "", "in"); entry("hard", '1', "../lone.txt", ""); entry("NUL", '0', "", "nul"); entry("dot.", '0', "", "dot"); entry("dev", '3', "", "");
+    memset(TB + TN, 0, 1024); put(P(L"esc.bin"), TB, TN + 1024);
+    CK(bn_open_other(&J, P(L"esc.bin"), T, NULL, made, 2048) == BN_OK); CK(J.skipped == 5); CK(J.files == 5);
+    CK(!exists(P(L"up.txt")) && !exists(P(L"through.txt")) && !exists(L"C:\\drive.txt"));
+    CK(text(M(L"abs\\ok.txt"), "ok")); CK(text(M(L"C_\\drive.txt"), "ok")); CK(text(M(L"ln\\through.txt"), "in")); CK(text(M(L"_NUL"), "nul")); CK(text(M(L"dot_"), "dot")); CK(!exists(M(L"hard")));
+    /* cut short, or a bad header: the archive itself is handed over, with the reason */
+    put(P(L"cut.bin"), TB, TN - 700); CK(bn_open_other(&J, P(L"cut.bin"), T, NULL, made, 2048) == BN_OK && wcsstr(made, L"\\cut.tar") && wcsstr(J.note, L"could not unpack"));
+    CK(same(P(L"cut.bin"), M(L""))); CK(!exists(P(L"cut")));
+    TB[1024 + 5] ^= 1; put(P(L"sum.bin"), TB, TN + 1024); CK(bn_open_other(&J, P(L"sum.bin"), T, NULL, made, 2048) == BN_OK && wcsstr(made, L"\\sum.tar") && !exists(P(L"sum")));
+    static BnPhase ph = BN_UNPACKING; J.progress = cancel_at; J.ctx = &ph;
+    CK(bn_open_other(&J, P(L"web.bin"), T, L"open-sesame-1", made, 2048) == BN_CANCEL); J.progress = NULL; J.cancel = 0;
+    CK(!exists(P(L"web (2)")) && !exists(P(L"web.gz")));
+    CK(count(L"*.part") == 0);
+}
+
 static void big(void)
 {
     /* 5 GB, so sizes past 4 GB are really exercised */
@@ -199,6 +249,7 @@ int main(int argc, char **argv)
     RUN("damage", damage(0, 0, 1))
     RUN("damage-locked", damage(1, argc > 3 ? atoi(argv[2]) : 0, argc > 3 ? atoi(argv[3]) : 1))
     RUN("others", hostile(); others())
+    RUN("archives", archives())
     if (!strcmp(part, "big")) big();
     wchar_t c[600]; swprintf(c, 600, L"rmdir /s /q \"\\\\?\\%ls\"", T); _wsystem(c);
     printf("%-14s %d checks, %d failed, %.1f s\n", part, ran, bad, (GetTickCount64() - t0) / 1000.0);

@@ -341,7 +341,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_PROG: {
-        static const wchar_t *ph[] = { L"Packing", L"Checking the new .bin", L"Opening" }; wchar_t t[100];
+        static const wchar_t *ph[] = { L"Packing", L"Checking the new .bin", L"Opening", L"Unpacking" }; wchar_t t[100];
         if (!BUSY || BUSY->j.cancel) return 0;
         SendMessageW(BAR, PBM_SETPOS, (WPARAM)l, 0); swprintf(t, 100, L"%ls... %d%%", ph[w], (int)l / 10); SetWindowTextW(C(IDC_INFO), t);
         swprintf(t, 100, L"%d%% - BNIT", (int)l / 10); SetWindowTextW(h, t); return 0; }

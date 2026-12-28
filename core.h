@@ -8,7 +8,7 @@
 #define BN_MAX_PASS 256
 
 typedef enum { BN_OK, BN_CANCEL, BN_ERR, BN_BADPASS, BN_DAMAGED } BnResult;
-typedef enum { BN_READING, BN_CHECKING, BN_OPENING } BnPhase;
+typedef enum { BN_READING, BN_CHECKING, BN_OPENING, BN_UNPACKING } BnPhase;
 
 typedef struct BnJob {
     volatile LONG cancel;                       /* set to 1 from any thread to stop */
@@ -35,7 +35,8 @@ BnResult bn_pack(BnJob *j, wchar_t *const *items, int n, const wchar_t *out, con
 /* Opens a BNIT .bin into a brand-new folder inside parent. Nothing is ever overwritten. */
 BnResult bn_unpack(BnJob *j, const wchar_t *bin, const wchar_t *parent, const wchar_t *pass, wchar_t *made, size_t cch);
 
-/* Opens any other supported .bin into a brand-new file inside parent. */
+/* Opens any other supported .bin into a brand-new file inside parent.
+   A .gz, .tar or .tar.gz, locked with OpenSSL or not, is unpacked into a brand-new folder. */
 BnResult bn_open_other(BnJob *j, const wchar_t *bin, const wchar_t *parent, const wchar_t *pass, wchar_t *made, size_t cch);
 
 BOOL bn_identify(const wchar_t *path, BnInfo *info, wchar_t *err, size_t cch);

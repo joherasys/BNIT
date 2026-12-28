@@ -27,14 +27,17 @@ Drop a `.bin` into the window and choose **Open a .bin**. The result always goes
 | What the .bin is | What BNIT does |
 |---|---|
 | Made by BNIT | Unpacks it, asking for the passphrase if it is locked |
+| A `.gz`, `.tar` or `.tar.gz` | Unpacks it into a normal file or folder |
 | Really a ZIP, 7z, RAR, PDF, Office file, picture, video, sound, database, text or `.iso` | Makes a copy with the right ending, so its own program can open it |
 | A raw CD image | Converts the data part to `.iso` |
-| Locked with `openssl enc` (AES in CBC mode) | Unlocks it with the passphrase |
+| Locked with `openssl enc` (AES in CBC mode) | Unlocks it with the passphrase, and unpacks it too if a `.gz`, `.tar` or `.tar.gz` is inside |
 | A program, device software, a disk copy, or a file locked by something else | Tells you what it looks like, and stops there |
 
 A `.bin` can hold anything, so no app can open them all. A key is not enough either: the app also has to know how the file was locked.
 
-OpenSSL files work with SHA-256 key derivation (PBKDF2 with 10,000, 100,000 or 600,000 rounds, or the old method) and the old MD5 method. These files have no damage check, so look the result over.
+OpenSSL files work with SHA-256 key derivation (PBKDF2 with 10,000, 100,000 or 600,000 rounds, or the old method) and the old MD5 method. These files have no damage check of their own, so look the result over. A `.gz` inside does have one, and BNIT uses it.
+
+From a `.tar`, links and device entries are left out, and names Windows doesn't allow are changed slightly. BNIT tells you how many. If an archive can't be unpacked, you get the archive itself and the reason.
 
 ## Security
 
